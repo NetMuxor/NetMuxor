@@ -1,0 +1,44 @@
+# NetMuxor example configuration
+#
+# By default, fallback = "direct" so unmatched hostnames (including your
+# primary system tailscaled tailnet and the public internet) dial directly
+# through the host OS network stack without interference.
+
+state_dir = "~/.local/share/netmuxor"
+
+[proxy]
+socks5_addr = "127.0.0.1:1055"
+http_addr   = "127.0.0.1:1056"
+fallback    = "direct"
+
+# Secondary Headscale network #1 (with optional DeckNexus portal + CIDR routing)
+[[networks]]
+name          = "hs1"
+control_url   = "https://hs1.example.com"
+decknexus_url = "https://portal.axonwall.com"
+hostname      = "laptop-hs1"
+domains       = ["hs1.internal"]
+cidrs         = ["10.42.0.0/24"]
+# auth_key    = "env:NETMUXOR_HS1_KEY"
+
+# Secondary Tailscale tailnet
+[[networks]]
+name     = "ts-work"
+hostname = "laptop-work"
+domains  = ["work-tailnet.ts.net"]
+# auth_key  = "env:NETMUXOR_TS_WORK_KEY"
+# ephemeral = false
+
+# ---------------------------------------------------------------------------
+# Optional Migration Path: bringing your primary tailnet into NetMuxor
+# ---------------------------------------------------------------------------
+# If you later want NetMuxor to manage *all* tailnets (and optionally set
+# fallback = "reject" or keep "direct" for public internet):
+# 1. Add your primary tailnet below.
+# 2. Run `netmuxor up` and authenticate via the printed URL (or auth_key).
+# 3. Stop/disable your system `tailscaled` when ready to switch over.
+#
+# [[networks]]
+# name     = "primary"
+# hostname = "laptop-primary"
+# domains  = ["primary-tailnet.ts.net"]
