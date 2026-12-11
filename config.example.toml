@@ -3,15 +3,26 @@
 # By default, fallback = "direct" so unmatched hostnames (including your
 # primary system tailscaled tailnet and the public internet) dial directly
 # through the host OS network stack without interference.
+#
+# Edit while the daemon runs, then apply live:  netmuxor reload  (or SIGHUP)
+# Explain a routing decision:                   netmuxor route <host>
 
 state_dir = "~/.local/share/netmuxor"
+# verbose = true # per-network tsnet debug logging
 
 [proxy]
 socks5_addr = "127.0.0.1:1055"
 http_addr   = "127.0.0.1:1056"
 fallback    = "direct"
+# The proxies are unauthenticated. Non-loopback binds are refused
+# unless you explicitly accept an open proxy into every network:
+# allow_non_loopback = true
 
 # Secondary Headscale network #1 (with optional DeckNexus portal + CIDR routing)
+# Explicit domains/cidrs are optional: with auto_discover on (default),
+# the net's MagicDNS suffix, peer hostnames/IPs, and primary subnet
+# routes are learned from its live status. Explicit routes outrank
+# discovered ones.
 [[networks]]
 name          = "hs1"
 control_url   = "https://hs1.example.com"
@@ -20,6 +31,8 @@ hostname      = "laptop-hs1"
 domains       = ["hs1.internal"]
 cidrs         = ["10.42.0.0/24"]
 # auth_key    = "env:NETMUXOR_HS1_KEY"
+# priority    = 10   # lower wins ties; duplicates need distinct priorities
+# auto_discover = false
 
 # Secondary Tailscale tailnet
 [[networks]]
@@ -28,6 +41,15 @@ hostname = "laptop-work"
 domains  = ["work-tailnet.ts.net"]
 # auth_key  = "env:NETMUXOR_TS_WORK_KEY"
 # ephemeral = false
+
+# Failover example: the same domain claimed by two nets. hs1 (priority
+# 10) is primary; if it is down or a dial fails, hs1-backup is tried.
+# [[networks]]
+# name        = "hs1-backup"
+# control_url = "https://hs1-backup.example.com"
+# hostname    = "laptop-hs1-backup"
+# domains     = ["hs1.internal"]
+# priority    = 20
 
 # ---------------------------------------------------------------------------
 # Optional Migration Path: bringing your primary tailnet into NetMuxor

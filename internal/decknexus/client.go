@@ -83,6 +83,9 @@ func NewClient(portalURL string) (*Client, error) {
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return nil, fmt.Errorf("unsupported DeckNexus URL scheme %q", parsed.Scheme)
 	}
+	if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) {
+		return nil, fmt.Errorf("DeckNexus URL %q uses plaintext http; credentials would be sent unencrypted (use https, or a loopback portal for local development)", portalURL)
+	}
 
 	jar, err := cookiejar.New(nil)
 	if err != nil {
@@ -148,19 +151,35 @@ func (c *Client) Nexus(ctx context.Context) (*NexusResponse, error) {
 	return &out, nil
 }
 
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
 // GrantedCIDRs extracts unique, normalized CIDR prefixes where granted && enabled.
 func GrantedCIDRs(resp *NexusResponse) []string {
+	cidrs, _ := GrantedCIDRsDetailed(resp)
+	return cidrs
+}
+
+// GrantedCIDRsDetailed is GrantedCIDRs plus the granted prefixes that
+// could not be parsed, so callers can surface them instead of silently
+// leaving a granted subnet unrouted.
+func GrantedCIDRsDetailed(resp *NexusResponse) (cidrs []string, skipped []string) {
 	if resp == nil {
-		return nil
+		return nil, nil
 	}
 	seen := make(map[netip.Prefix]struct{})
-	var out []string
 	for _, n := range resp.Networks {
 		if !n.Granted || !n.Enabled {
 			continue
 		}
 		pfx, err := netip.ParsePrefix(strings.TrimSpace(n.Prefix))
 		if err != nil {
+			skipped = append(skipped, n.Prefix)
 			continue
 		}
 		pfx = pfx.Masked()
@@ -168,9 +187,9 @@ func GrantedCIDRs(resp *NexusResponse) []string {
 			continue
 		}
 		seen[pfx] = struct{}{}
-		out = append(out, pfx.String())
+		cidrs = append(cidrs, pfx.String())
 	}
-	return out
+	return cidrs, skipped
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, respBody any) error {
