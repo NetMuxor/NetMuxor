@@ -1,12 +1,15 @@
 package control
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"time"
@@ -14,21 +17,28 @@ import (
 	"netmuxor/internal/mux"
 )
 
-// StatusProvider supplies live status for managed networks.
+// StatusProvider supplies live status and route explanations for
+// managed networks.
 type StatusProvider interface {
 	Status(ctx context.Context) []mux.NetworkStatus
+	Explain(host string) mux.Decision
 }
 
-// Server exposes a local Unix-socket HTTP API for `netmuxor status`.
+// ReloadFunc re-reads the daemon's config and applies it live.
+type ReloadFunc func(ctx context.Context) error
+
+// Server exposes a local Unix-socket HTTP API for `netmuxor status`,
+// `netmuxor route`, and `netmuxor reload`.
 type Server struct {
 	socketPath string
 	provider   StatusProvider
+	reload     ReloadFunc
 	ln         net.Listener
 	httpSrv    *http.Server
 }
 
 // StartServer listens on socketPath (mode 0600), removing any stale socket file first.
-func StartServer(socketPath string, provider StatusProvider) (*Server, error) {
+func StartServer(socketPath string, provider StatusProvider, reload ReloadFunc) (*Server, error) {
 	if err := os.MkdirAll(filepath.Dir(socketPath), 0o700); err != nil {
 		return nil, fmt.Errorf("create control socket dir: %w", err)
 	}
@@ -53,22 +63,54 @@ func StartServer(socketPath string, provider StatusProvider) (*Server, error) {
 		return nil, fmt.Errorf("chmod control socket %q: %w", socketPath, err)
 	}
 
+	srv := &Server{
+		socketPath: socketPath,
+		provider:   provider,
+		reload:     reload,
+		ln:         ln,
+	}
+
 	muxHTTP := http.NewServeMux()
 	muxHTTP.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		statuses := provider.Status(r.Context())
-		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(statuses)
+		writeJSON(w, provider.Status(r.Context()))
+	})
+	muxHTTP.HandleFunc("/route", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		host := r.URL.Query().Get("host")
+		if host == "" {
+			http.Error(w, "missing ?host=", http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, provider.Explain(host))
+	})
+	muxHTTP.HandleFunc("/reload", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if srv.reload == nil {
+			http.Error(w, "reload not supported by this daemon", http.StatusNotImplemented)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+		defer cancel()
+		if err := srv.reload(ctx); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		writeJSON(w, map[string]any{"reloaded": true})
 	})
 
-	srv := &Server{
-		socketPath: socketPath,
-		provider:   provider,
-		ln:         ln,
-		httpSrv:    &http.Server{Handler: muxHTTP},
+	srv.httpSrv = &http.Server{
+		Handler:           muxHTTP,
+		ReadHeaderTimeout: 5 * time.Second,
 	}
 
 	go func() {
@@ -81,6 +123,11 @@ func StartServer(socketPath string, provider StatusProvider) (*Server, error) {
 	return srv, nil
 }
 
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
 // Close shuts down the control socket server and removes the socket file.
 func (s *Server) Close(ctx context.Context) error {
 	err := s.httpSrv.Shutdown(ctx)
@@ -88,10 +135,9 @@ func (s *Server) Close(ctx context.Context) error {
 	return err
 }
 
-// ClientStatus queries the running NetMuxor daemon via its Unix control socket.
-func ClientStatus(ctx context.Context, socketPath string) ([]mux.NetworkStatus, error) {
-	client := &http.Client{
-		Timeout: 5 * time.Second,
+func client(socketPath string) *http.Client {
+	return &http.Client{
+		Timeout: 65 * time.Second,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 				var d net.Dialer
@@ -99,24 +145,53 @@ func ClientStatus(ctx context.Context, socketPath string) ([]mux.NetworkStatus, 
 			},
 		},
 	}
+}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://netmuxor/status", nil)
+func doJSON(ctx context.Context, socketPath, method, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, method, "http://netmuxor"+path, nil)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	resp, err := client.Do(req)
+	resp, err := client(socketPath).Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("query control socket %q: %w", socketPath, err)
+		return fmt.Errorf("query control socket %q: %w", socketPath, err)
 	}
 	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("control socket returned HTTP %d", resp.StatusCode)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return fmt.Errorf("read control response: %w", err)
 	}
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("control socket returned HTTP %d: %s", resp.StatusCode, bytes.TrimSpace(raw))
+	}
+	if out != nil {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return fmt.Errorf("decode control response: %w", err)
+		}
+	}
+	return nil
+}
 
+// ClientStatus queries the running NetMuxor daemon via its Unix control socket.
+func ClientStatus(ctx context.Context, socketPath string) ([]mux.NetworkStatus, error) {
 	var statuses []mux.NetworkStatus
-	if err := json.NewDecoder(resp.Body).Decode(&statuses); err != nil {
-		return nil, fmt.Errorf("decode status response: %w", err)
+	if err := doJSON(ctx, socketPath, http.MethodGet, "/status", &statuses); err != nil {
+		return nil, err
 	}
 	return statuses, nil
+}
+
+// ClientRoute asks the running daemon how it would route host.
+func ClientRoute(ctx context.Context, socketPath, host string) (*mux.Decision, error) {
+	var dec mux.Decision
+	path := "/route?host=" + url.QueryEscape(host)
+	if err := doJSON(ctx, socketPath, http.MethodGet, path, &dec); err != nil {
+		return nil, err
+	}
+	return &dec, nil
+}
+
+// ClientReload asks the running daemon to re-read and apply its config.
+func ClientReload(ctx context.Context, socketPath string) error {
+	return doJSON(ctx, socketPath, http.MethodPost, "/reload", nil)
 }

@@ -5,10 +5,15 @@ NetMuxor is a single-binary Headscale/Tailscale userspace muxer written in Go. I
 ## Features
 
 - **Single binary, zero root**: Runs unprivileged userspace `tsnet` nodes with per-network state under `~/.local/share/netmuxor/<name>`.
-- **Unified hostname-based routing**: One SOCKS5 port (`127.0.0.1:1055`) and one HTTP/PAC port (`127.0.0.1:1056`) route requests to the right Headscale or Tailscale network using longest-suffix-wins domain matching.
+- **Unified hostname-based routing**: One SOCKS5 port (`127.0.0.1:1055`) and one HTTP/PAC port (`127.0.0.1:1056`) route requests to the right Headscale or Tailscale network using longest-suffix-wins domain matching and longest-prefix-wins CIDR matching.
+- **Auto-discovered routes**: Each node's live status feeds the route table — its MagicDNS suffix, peer hostnames (full and short, e.g. `box`), peer `100.x` IPs, primary subnet routes, and extra DNS records route through the right net with no manual enumeration. Opt out per network with `auto_discover = false`.
+- **Per-network isolation**: One net failing to start or sitting in `NeedsLogin` never takes the others down; its routes fail fast with the state (and auth URL) instead of hanging. `netmuxor status` shows state, peers, health, and discovered routes per net.
+- **Priority + failover**: Two nets may claim the same domain/CIDR with distinct `priority` values (lower wins); dials fail over to the next candidate, and health-aware selection skips nets that cannot dial.
+- **Hot reload**: Edit `config.toml`, then `netmuxor reload` (or SIGHUP) — networks are added/removed/restarted as needed and route-only changes apply without touching nodes. DeckNexus enroll/sync apply live the same way. `netmuxor route <host>` explains any routing decision.
 - **Primary tailnet coexistence**: With `fallback = "direct"` (the default), unmatched hosts—including your primary system `tailscaled` tailnet and the public internet—dial directly via the OS network stack.
 - **Drop-in SSH integration**: `netmuxor dial %h %p` acts as an SSH `ProxyCommand` without needing `nc -X 5`.
-- **Browser PAC auto-config**: Serve `http://127.0.0.1:1056/proxy.pac` so only matching tailnet/headscale domains traverse the proxy.
+- **Browser PAC auto-config**: Serve `http://127.0.0.1:1056/proxy.pac` so only matching tailnet/headscale domains traverse the proxy. The PAC mirrors the router, including IPv6 CIDRs and `fallback = "reject"`.
+- **Safe by default**: The unauthenticated proxies refuse non-loopback binds unless `proxy.allow_non_loopback = true`; config writes are atomic `0600`, preserve comments and `env:` auth-key references, and never expand secrets to disk.
 
 ## Quickstart
 
@@ -38,7 +43,11 @@ On first launch without an `auth_key`, each node prints its interactive login UR
 
 ```bash
 ./bin/netmuxor status
+./bin/netmuxor route db.hs1.internal   # which net, via which rule, and why
+./bin/netmuxor reload                  # after editing config.toml
 ```
+
+A network needs no `domains`/`cidrs` at all if auto-discovery is on (the default): once it authenticates, its MagicDNS suffix, peers, and subnet routes become routable automatically. Explicit `domains`/`cidrs` remain useful for split-DNS names and subnets the control plane doesn't advertise, and always outrank discovered claims.
 
 ## Client Integration
 
@@ -90,7 +99,7 @@ NetMuxor will prompt for your DeckNexus credentials (or read `DECKNEXUS_USERNAME
 ./bin/netmuxor decknexus sync -name axonwall
 ```
 
-Requests to any synced CIDR (e.g., `10.42.1.25:5432`) are matched via longest-prefix-wins in NetMuxor's SOCKS5, HTTP/CONNECT, and PAC (`isInNet(...)`) routers.
+Requests to any synced CIDR (e.g., `10.42.1.25:5432`) are matched via longest-prefix-wins in NetMuxor's SOCKS5, HTTP/CONNECT, and PAC (`isInNet(...)`) routers. Both enroll and sync preserve the rest of your config file (comments and `env:` references included) and, when the daemon is running, apply the change live via reload — no restart needed.
 
 ## Primary Tailnet Coexistence & Migration Path
 

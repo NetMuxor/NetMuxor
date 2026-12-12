@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -28,7 +27,7 @@ import (
 	"netmuxor/internal/proxy"
 )
 
-const version = "0.1.0"
+const version = "0.2.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -45,6 +44,10 @@ func main() {
 		err = runUp(args)
 	case "status":
 		err = runStatus(args)
+	case "route":
+		err = runRoute(args)
+	case "reload":
+		err = runReload(args)
 	case "dial":
 		err = runDial(args)
 	case "pac":
@@ -80,6 +83,8 @@ Usage:
 Commands:
   up         Start embedded tsnet nodes and unified SOCKS5 + HTTP/PAC proxies
   status     Show live status of managed networks from the running daemon
+  route      Explain which network a host/IP would route through, and why
+  reload     Ask the running daemon to re-read config.toml and apply it live
   dial       Dial host:port over SOCKS5 and bridge stdin/stdout (SSH ProxyCommand)
   pac        Print the generated Proxy Auto-Config (PAC) script
   init       Create a starter configuration file
@@ -99,30 +104,23 @@ func runUp(args []string) error {
 	if err != nil {
 		return err
 	}
+	resolvedCfgPath := *cfgPath
+	if resolvedCfgPath == "" {
+		resolvedCfgPath, err = config.DefaultConfigPath()
+		if err != nil {
+			return err
+		}
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	mgr := mux.NewManager(cfg, os.Stderr)
-	fmt.Fprintf(os.Stderr, "[netmuxor] starting %d network(s)...\n", len(cfg.Networks))
-	router, err := mgr.Start(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_ = mgr.Close()
-	}()
+	router := mgr.Router()
 
-	ctrlSrv, err := control.StartServer(cfg.ControlSocket, mgr)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancel()
-		_ = ctrlSrv.Close(shutCtx)
-	}()
-
+	// Bind listeners before starting any node: a port clash or a second
+	// daemon must fail fast without registering ephemeral nodes or
+	// consuming auth keys.
 	socksLn, err := net.Listen("tcp", cfg.Proxy.Socks5Addr)
 	if err != nil {
 		return fmt.Errorf("listen SOCKS5 %q: %w", cfg.Proxy.Socks5Addr, err)
@@ -135,13 +133,67 @@ func runUp(args []string) error {
 	}
 	defer httpLn.Close()
 
+	reload := func(rctx context.Context) error {
+		newCfg, err := config.Load(resolvedCfgPath)
+		if err != nil {
+			return err
+		}
+		if err := mgr.Reload(rctx, newCfg); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "[netmuxor] config reloaded: %d network(s), fallback=%s\n", len(newCfg.Networks), newCfg.Proxy.Fallback)
+		return nil
+	}
+
+	ctrlSrv, err := control.StartServer(cfg.ControlSocket, mgr, reload)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = ctrlSrv.Close(shutCtx)
+	}()
+
+	fmt.Fprintf(os.Stderr, "[netmuxor] starting %d network(s)...\n", len(cfg.Networks))
+	if _, err := mgr.Start(ctx); err != nil {
+		return err
+	}
+	defer func() {
+		_ = mgr.Close()
+	}()
+	for _, st := range mgr.Status(ctx) {
+		if st.Error != "" {
+			fmt.Fprintf(os.Stderr, "[netmuxor/%s] degraded: %s\n", st.Name, st.Error)
+		} else if st.AuthURL != "" {
+			fmt.Fprintf(os.Stderr, "[netmuxor/%s] needs authentication: %s\n", st.Name, st.AuthURL)
+		}
+	}
+
+	// SIGHUP reloads the config live (same as `netmuxor reload`).
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	defer signal.Stop(hupCh)
+	go func() {
+		for range hupCh {
+			rctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			if err := reload(rctx); err != nil {
+				fmt.Fprintf(os.Stderr, "[netmuxor] reload failed (keeping previous config): %v\n", err)
+			}
+			cancel()
+		}
+	}()
+
 	socksSrv := proxy.NewSOCKS5Server(router, func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, "[netmuxor/socks5] "+format+"\n", args...)
 	})
 	httpHandler := proxy.NewHTTPHandler(router, cfg.Proxy.HTTPAddr, func(format string, args ...any) {
 		fmt.Fprintf(os.Stderr, "[netmuxor/http] "+format+"\n", args...)
 	})
-	httpSrv := &http.Server{Handler: httpHandler}
+	httpSrv := &http.Server{
+		Handler:           httpHandler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
 
 	errCh := make(chan error, 2)
 	go func() {
@@ -159,18 +211,18 @@ func runUp(args []string) error {
 	fmt.Fprintf(os.Stderr, "[netmuxor] HTTP/PAC listening on http://%s/proxy.pac\n", cfg.Proxy.HTTPAddr)
 	fmt.Fprintf(os.Stderr, "[netmuxor] control socket at %s (fallback=%s)\n", cfg.ControlSocket, cfg.Proxy.Fallback)
 
+	var runErr error
 	select {
 	case <-ctx.Done():
 		fmt.Fprintf(os.Stderr, "\n[netmuxor] shutting down...\n")
-	case err := <-errCh:
-		return err
+	case runErr = <-errCh:
 	}
 
 	_ = socksLn.Close()
 	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutCtx)
-	return nil
+	return runErr
 }
 
 func runStatus(args []string) error {
@@ -194,22 +246,133 @@ func runStatus(args []string) error {
 	}
 
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(tw, "NETWORK\tSTATE\tIPS\tDOMAINS\tAUTH / NOTE")
+	fmt.Fprintln(tw, "NETWORK\tSTATE\tPEERS\tIPS\tROUTES\tAUTH / NOTE")
 	for _, st := range statuses {
 		ips := strings.Join(st.TailscaleIPs, ",")
 		if ips == "" {
 			ips = "-"
 		}
-		domains := strings.Join(st.Domains, ",")
+		routes := append([]string(nil), st.Domains...)
+		routes = append(routes, st.CIDRs...)
+		for _, d := range st.DiscoveredDomains {
+			routes = append(routes, d+" (discovered)")
+		}
+		if st.DiscoveredHosts > 0 || st.DiscoveredCIDRs > 0 {
+			routes = append(routes, fmt.Sprintf("+%d hosts/+%d cidrs discovered", st.DiscoveredHosts, st.DiscoveredCIDRs))
+		}
 		note := "-"
 		if st.Error != "" {
 			note = st.Error
 		} else if st.AuthURL != "" {
 			note = st.AuthURL
+		} else if len(st.Health) > 0 {
+			note = strings.Join(st.Health, "; ")
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", st.Name, st.BackendState, ips, domains, note)
+		fmt.Fprintf(tw, "%s\t%s\t%d\t%s\t%s\t%s\n", st.Name, st.BackendState, st.PeerCount, ips, strings.Join(routes, ","), note)
 	}
 	return tw.Flush()
+}
+
+func runRoute(args []string) error {
+	fs := flag.NewFlagSet("route", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to config.toml")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	rest := fs.Args()
+	if len(rest) != 1 {
+		return errors.New("usage: netmuxor route [-config path] <host[:port]|ip[:port]>")
+	}
+	host := rest[0]
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	dec, err := control.ClientRoute(ctx, cfg.ControlSocket, host)
+	if err != nil {
+		// Daemon not running: answer from config alone and say so —
+		// discovered routes and health are unavailable offline.
+		dialers := make(map[string]mux.Dialer, len(cfg.Networks))
+		noop := mux.DialFunc(func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("not dialing")
+		})
+		for _, n := range cfg.Networks {
+			dialers[n.Name] = noop
+		}
+		router, rerr := mux.NewRouter(cfg.Networks, dialers, cfg.Proxy.Fallback)
+		if rerr != nil {
+			return rerr
+		}
+		offline := router.Explain(host)
+		dec = &offline
+		fmt.Println("(daemon not reachable; config-only answer, discovered routes/health unavailable)")
+	}
+
+	fmt.Printf("%s -> %s (fallback=%s)\n", dec.Host, orNone(dec.Network), dec.Fallback)
+	for i, c := range dec.Candidates {
+		marker := " "
+		if c.Network == dec.Network {
+			marker = "*"
+		}
+		state := c.State
+		if state == "" {
+			state = "unknown"
+		}
+		fmt.Printf(" %s %d. %-16s via %-28s source=%s priority=%d state=%s\n",
+			marker, i+1, c.Network, c.Rule, c.Source, c.Priority, state)
+	}
+	if dec.Note != "" {
+		fmt.Println(dec.Note)
+	}
+	return nil
+}
+
+func orNone(s string) string {
+	if s == "" {
+		return "(rejected)"
+	}
+	return s
+}
+
+func runReload(args []string) error {
+	fs := flag.NewFlagSet("reload", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to config.toml")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
+	defer cancel()
+	if err := control.ClientReload(ctx, cfg.ControlSocket); err != nil {
+		return err
+	}
+	fmt.Println("Daemon reloaded config.")
+	return nil
+}
+
+// notifyDaemonReload asks a running daemon to apply the config just
+// written, reporting whether it took effect live.
+func notifyDaemonReload(cfgPath string) {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Printf("  Live reload:   skipped (config reload check failed: %v)\n", err)
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 65*time.Second)
+	defer cancel()
+	if err := control.ClientReload(ctx, cfg.ControlSocket); err != nil {
+		fmt.Printf("  Live reload:   daemon not reachable; changes apply on next `netmuxor up` (%v)\n", err)
+		return
+	}
+	fmt.Println("  Live reload:   applied to the running daemon")
 }
 
 func runDial(args []string) error {
@@ -242,20 +405,23 @@ func runDial(args []string) error {
 	}
 	defer conn.Close()
 
-	var wg sync.WaitGroup
-	wg.Add(2)
+	done := make(chan struct{}, 2)
 	go func() {
-		defer wg.Done()
 		_, _ = io.Copy(conn, os.Stdin)
 		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
+		done <- struct{}{}
 	}()
 	go func() {
-		defer wg.Done()
 		_, _ = io.Copy(os.Stdout, conn)
+		done <- struct{}{}
 	}()
-	wg.Wait()
+	// Whichever direction ends first ends the session: if the remote
+	// closes, don't hang waiting on stdin (SSH ProxyCommand would
+	// otherwise wedge), and vice versa.
+	<-done
+	_ = conn.Close()
 	return nil
 }
 
@@ -408,11 +574,8 @@ func runDeckNexusEnroll(args []string) error {
 		return err
 	}
 
-	cidrs := decknexus.GrantedCIDRs(nexusResp)
+	cidrs, skipped := decknexus.GrantedCIDRsDetailed(nexusResp)
 	domains := splitCSV(*domainsRaw)
-	if len(domains) == 0 && len(cidrs) == 0 {
-		return errors.New("DeckNexus returned no granted CIDRs and no -domains were specified; pass -domains to configure routing")
-	}
 
 	targetCfg := *cfgPath
 	if targetCfg == "" {
@@ -423,15 +586,33 @@ func runDeckNexusEnroll(args []string) error {
 		}
 	}
 
-	netCfg := config.NetworkConfig{
-		Name:         netName,
-		ControlURL:   pub.HeadscalePublicURL,
-		Hostname:     strings.TrimSpace(*hostname),
-		AuthKey:      preAuth.PreAuthKey.Key,
-		Domains:      domains,
-		CIDRs:        cidrs,
-		DeckNexusURL: strings.TrimRight(strings.TrimSpace(*portalURL), "/"),
-		Ephemeral:    *ephemeral,
+	// Re-enrolling an existing network merges into its entry instead of
+	// clobbering locally configured domains/hostname/priority.
+	netCfg := config.NetworkConfig{Name: netName}
+	if existing, err := config.Load(targetCfg); err == nil {
+		for _, n := range existing.Networks {
+			if n.Name == netName {
+				netCfg = n
+				break
+			}
+		}
+	}
+	if len(domains) == 0 {
+		domains = netCfg.Domains
+	}
+	if len(domains) == 0 && len(cidrs) == 0 {
+		return errors.New("DeckNexus returned no granted CIDRs and no -domains were specified; pass -domains to configure routing")
+	}
+	netCfg.ControlURL = pub.HeadscalePublicURL
+	if strings.TrimSpace(*hostname) != "" {
+		netCfg.Hostname = strings.TrimSpace(*hostname)
+	}
+	netCfg.AuthKey = preAuth.PreAuthKey.Key
+	netCfg.Domains = domains
+	netCfg.CIDRs = cidrs
+	netCfg.DeckNexusURL = strings.TrimRight(strings.TrimSpace(*portalURL), "/")
+	if *ephemeral {
+		netCfg.Ephemeral = true
 	}
 
 	if _, err := config.UpsertNetwork(targetCfg, netCfg); err != nil {
@@ -441,8 +622,12 @@ func runDeckNexusEnroll(args []string) error {
 	fmt.Printf("Enrolled %q via %s\n", netName, pub.PortalName)
 	fmt.Printf("  Headscale control URL: %s\n", pub.HeadscalePublicURL)
 	fmt.Printf("  Granted CIDRs (%d):    %s\n", len(cidrs), formatOrNone(cidrs))
+	if len(skipped) > 0 {
+		fmt.Printf("  WARNING unparsable granted prefixes skipped: %s\n", strings.Join(skipped, ", "))
+	}
 	fmt.Printf("  Routed domains (%d):   %s\n", len(domains), formatOrNone(domains))
 	fmt.Printf("  Config saved (0600):   %s (pre-auth key stored securely)\n", targetCfg)
+	notifyDaemonReload(targetCfg)
 	return nil
 }
 
@@ -509,7 +694,7 @@ func runDeckNexusSync(args []string) error {
 		return err
 	}
 
-	cidrs := decknexus.GrantedCIDRs(nexusResp)
+	cidrs, skipped := decknexus.GrantedCIDRsDetailed(nexusResp)
 	if len(cidrs) == 0 && len(found.Domains) == 0 {
 		return errors.New("DeckNexus returned no granted CIDRs and network has no domains configured")
 	}
@@ -522,6 +707,10 @@ func runDeckNexusSync(args []string) error {
 
 	fmt.Printf("Synced %q from %s\n", updated.Name, updated.DeckNexusURL)
 	fmt.Printf("  Granted CIDRs (%d): %s\n", len(cidrs), formatOrNone(cidrs))
+	if len(skipped) > 0 {
+		fmt.Printf("  WARNING unparsable granted prefixes skipped: %s\n", strings.Join(skipped, ", "))
+	}
+	notifyDaemonReload(targetCfg)
 	return nil
 }
 
@@ -605,19 +794,28 @@ func formatOrNone(items []string) string {
 
 const starterConfigTemplate = `# NetMuxor configuration
 # Primary system tailscaled can stay untouched when fallback = "direct".
+# Edit while the daemon runs, then apply live with: netmuxor reload
+# (or SIGHUP). Check routing with: netmuxor route <host>
 
 [proxy]
 socks5_addr = "127.0.0.1:1055"
 http_addr   = "127.0.0.1:1056"
 fallback    = "direct" # "direct" (OS stack / primary tailscaled) or "reject"
+# The proxies are unauthenticated; non-loopback binds require:
+# allow_non_loopback = true
 
-# Example secondary Headscale network:
+# Example secondary Headscale network. Domains/CIDRs listed here are
+# explicit routes; by default NetMuxor also auto-discovers each net's
+# MagicDNS suffix, peer hostnames/IPs, and subnet routes from its live
+# status (auto_discover = false to opt out).
 [[networks]]
 name        = "hs1"
 control_url = "https://hs1.example.com"
 hostname    = "laptop-hs1"
 domains     = ["hs1.internal"]
 # auth_key  = "env:NETMUXOR_HS1_KEY"
+# priority  = 10 # lower wins when two nets claim the same domain/CIDR;
+#                # the other becomes a failover candidate
 
 # Example secondary Tailscale tailnet:
 # [[networks]]

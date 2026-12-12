@@ -28,9 +28,15 @@ func NewHTTPHandler(router *mux.Router, pacHost string, errLog func(string, ...a
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return router.Dial(ctx, network, addr)
 		},
+		// Never honour proxy env vars: this transport *is* the proxy,
+		// and its dialer already routes per-network.
+		Proxy:                 nil,
 		ForceAttemptHTTP2:     false,
+		MaxIdleConns:          100,
+		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: 60 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
 	}
 	return &HTTPHandler{
@@ -62,8 +68,13 @@ func (h *HTTPHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *HTTPHandler) handlePAC(w http.ResponseWriter, r *http.Request) {
 	addr := h.pacHost
-	if r.Host != "" {
-		addr = r.Host
+	// Only trust the request Host when the configured address is not
+	// directly usable (unspecified bind), and only if it parses as a
+	// host:port — it is reflected into the PAC script.
+	if host, _, err := net.SplitHostPort(addr); err == nil && (host == "" || host == "0.0.0.0" || host == "::") {
+		if _, _, err := net.SplitHostPort(r.Host); err == nil {
+			addr = r.Host
+		}
 	}
 	w.Header().Set("Content-Type", "application/x-ns-proxy-autoconfig")
 	w.WriteHeader(http.StatusOK)

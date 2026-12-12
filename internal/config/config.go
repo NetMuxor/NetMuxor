@@ -4,10 +4,14 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -20,13 +24,17 @@ const (
 	FallbackReject    = "reject"
 )
 
-var validNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+var (
+	validNameRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
+	validLabelRe = regexp.MustCompile(`^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`)
+)
 
 // Config holds the full NetMuxor configuration.
 type Config struct {
 	Proxy         ProxyConfig     `toml:"proxy"`
 	StateDir      string          `toml:"state_dir"`
 	ControlSocket string          `toml:"control_socket"`
+	Verbose       bool            `toml:"verbose,omitempty"`
 	Networks      []NetworkConfig `toml:"networks"`
 }
 
@@ -35,6 +43,10 @@ type ProxyConfig struct {
 	Socks5Addr string `toml:"socks5_addr"`
 	HTTPAddr   string `toml:"http_addr"`
 	Fallback   string `toml:"fallback"`
+	// AllowNonLoopback must be set explicitly before either proxy listener
+	// may bind a non-loopback address. The proxies are unauthenticated, so
+	// a non-loopback bind is an open proxy into every configured network.
+	AllowNonLoopback bool `toml:"allow_non_loopback,omitempty"`
 }
 
 // NetworkConfig defines a single embedded tsnet node and its routed domains/CIDRs.
@@ -47,6 +59,26 @@ type NetworkConfig struct {
 	CIDRs        []string `toml:"cidrs,omitempty"`
 	DeckNexusURL string   `toml:"decknexus_url,omitempty"`
 	Ephemeral    bool     `toml:"ephemeral,omitempty"`
+	// Priority breaks ties between networks that claim the same domain or
+	// CIDR: lower wins, and the others become failover candidates. Exact
+	// duplicates across networks require distinct priorities.
+	Priority int `toml:"priority,omitempty"`
+	// AutoDiscover controls whether routes learned from the node's live
+	// status (MagicDNS suffix, peer IPs, primary subnet routes, extra DNS
+	// records) are added to the route table. Defaults to true.
+	AutoDiscover *bool `toml:"auto_discover,omitempty"`
+
+	// authKeyRef remembers an "env:VAR" reference so that saving the config
+	// writes the reference back instead of the expanded secret.
+	// authKeyValue is the expanded value at load time; if AuthKey is
+	// later replaced with a different literal, the reference is dropped.
+	authKeyRef   string
+	authKeyValue string
+}
+
+// AutoDiscoverEnabled reports whether auto-discovery is on for this network.
+func (n *NetworkConfig) AutoDiscoverEnabled() bool {
+	return n.AutoDiscover == nil || *n.AutoDiscover
 }
 
 // DefaultConfigPath returns the default user configuration path.
@@ -136,6 +168,17 @@ func (c *Config) normalizeAndValidate() error {
 	if c.Proxy.Fallback != FallbackDirect && c.Proxy.Fallback != FallbackReject {
 		return fmt.Errorf("proxy.fallback must be %q or %q, got %q", FallbackDirect, FallbackReject, c.Proxy.Fallback)
 	}
+	for _, lst := range []struct{ key, addr string }{
+		{"proxy.socks5_addr", c.Proxy.Socks5Addr},
+		{"proxy.http_addr", c.Proxy.HTTPAddr},
+	} {
+		if err := validateListenAddr(lst.key, lst.addr, c.Proxy.AllowNonLoopback); err != nil {
+			return err
+		}
+	}
+	if c.Proxy.Socks5Addr == c.Proxy.HTTPAddr {
+		return fmt.Errorf("proxy.socks5_addr and proxy.http_addr must differ (both %q)", c.Proxy.Socks5Addr)
+	}
 
 	if c.StateDir == "" {
 		var err error
@@ -165,9 +208,10 @@ func (c *Config) normalizeAndValidate() error {
 		return errors.New("at least one [[networks]] entry is required")
 	}
 
-	seenNames := make(map[string]struct{}, len(c.Networks))
-	seenDomains := make(map[string]string)
-	seenCIDRs := make(map[netip.Prefix]string)
+	seenNames := make(map[string]string, len(c.Networks)) // lowercased -> original
+	seenIdentity := make(map[string]string)               // controlURL|hostname -> name
+	domainOwners := make(map[string][]domainClaim)
+	cidrOwners := make(map[netip.Prefix][]domainClaim)
 
 	for i := range c.Networks {
 		n := &c.Networks[i]
@@ -175,15 +219,40 @@ func (c *Config) normalizeAndValidate() error {
 		if !validNameRe.MatchString(n.Name) {
 			return fmt.Errorf("networks[%d].name %q must match %s", i, n.Name, validNameRe.String())
 		}
-		if _, dup := seenNames[n.Name]; dup {
-			return fmt.Errorf("duplicate network name %q", n.Name)
+		// Names become state directory names; reject case-insensitive
+		// collisions so two nodes never share a state dir on a
+		// case-insensitive filesystem.
+		if prev, dup := seenNames[strings.ToLower(n.Name)]; dup {
+			return fmt.Errorf("duplicate network name %q (conflicts with %q)", n.Name, prev)
 		}
-		seenNames[n.Name] = struct{}{}
+		seenNames[strings.ToLower(n.Name)] = n.Name
 
 		if n.Hostname == "" {
-			n.Hostname = "netmuxor-" + n.Name
+			n.Hostname = "netmuxor-" + strings.ToLower(n.Name)
+		}
+		n.Hostname = strings.ToLower(strings.TrimSpace(n.Hostname))
+		if !validLabelRe.MatchString(n.Hostname) {
+			return fmt.Errorf("network %q hostname %q must be a single DNS label (letters, digits, hyphens)", n.Name, n.Hostname)
 		}
 
+		n.ControlURL = strings.TrimRight(strings.TrimSpace(n.ControlURL), "/")
+		if n.ControlURL != "" {
+			if err := validateHTTPURL("control_url", n.ControlURL, true); err != nil {
+				return fmt.Errorf("network %q: %w", n.Name, err)
+			}
+		}
+		identity := strings.ToLower(n.ControlURL) + "|" + n.Hostname
+		if prev, dup := seenIdentity[identity]; dup {
+			return fmt.Errorf("networks %q and %q share control_url %q and hostname %q; node names would collide on that control server", prev, n.Name, n.ControlURL, n.Hostname)
+		}
+		seenIdentity[identity] = n.Name
+
+		if n.authKeyRef != "" && n.AuthKey != n.authKeyValue {
+			// AuthKey was replaced after load; the env: reference no
+			// longer describes it.
+			n.authKeyRef = ""
+			n.authKeyValue = ""
+		}
 		if strings.HasPrefix(n.AuthKey, "env:") {
 			envName := strings.TrimPrefix(n.AuthKey, "env:")
 			if envName == "" {
@@ -193,100 +262,275 @@ func (c *Config) normalizeAndValidate() error {
 			if !ok || val == "" {
 				return fmt.Errorf("network %q requires environment variable %s to be set", n.Name, envName)
 			}
+			n.authKeyRef = n.AuthKey
+			n.authKeyValue = val
 			n.AuthKey = val
 		}
 
-		if len(n.Domains) == 0 && len(n.CIDRs) == 0 {
-			return fmt.Errorf("network %q must specify at least one domain suffix or CIDR", n.Name)
+		if len(n.Domains) == 0 && len(n.CIDRs) == 0 && !n.AutoDiscoverEnabled() {
+			return fmt.Errorf("network %q must specify at least one domain suffix or CIDR (or leave auto_discover enabled)", n.Name)
 		}
 
 		normalizedDomains := make([]string, 0, len(n.Domains))
+		seenLocal := make(map[string]struct{})
 		for _, d := range n.Domains {
 			norm := NormalizeDomain(d)
 			if norm == "" {
 				return fmt.Errorf("network %q contains empty domain", n.Name)
 			}
-			if owner, dup := seenDomains[norm]; dup {
-				return fmt.Errorf("domain %q assigned to both %q and %q", norm, owner, n.Name)
+			if err := ValidateDomain(norm); err != nil {
+				return fmt.Errorf("network %q domain %q: %w", n.Name, d, err)
 			}
-			seenDomains[norm] = n.Name
+			if _, dup := seenLocal[norm]; dup {
+				continue
+			}
+			seenLocal[norm] = struct{}{}
+			domainOwners[norm] = append(domainOwners[norm], domainClaim{name: n.Name, priority: n.Priority})
 			normalizedDomains = append(normalizedDomains, norm)
 		}
 		n.Domains = normalizedDomains
 
 		normalizedCIDRs := make([]string, 0, len(n.CIDRs))
+		seenLocalCIDR := make(map[netip.Prefix]struct{})
 		for _, rawCIDR := range n.CIDRs {
 			pfx, err := netip.ParsePrefix(strings.TrimSpace(rawCIDR))
 			if err != nil {
 				return fmt.Errorf("network %q invalid CIDR %q: %w", n.Name, rawCIDR, err)
 			}
 			pfx = pfx.Masked()
-			if owner, dup := seenCIDRs[pfx]; dup {
-				return fmt.Errorf("CIDR %q assigned to both %q and %q", pfx.String(), owner, n.Name)
+			if _, dup := seenLocalCIDR[pfx]; dup {
+				continue
 			}
-			seenCIDRs[pfx] = n.Name
+			seenLocalCIDR[pfx] = struct{}{}
+			cidrOwners[pfx] = append(cidrOwners[pfx], domainClaim{name: n.Name, priority: n.Priority})
 			normalizedCIDRs = append(normalizedCIDRs, pfx.String())
 		}
 		n.CIDRs = normalizedCIDRs
 
 		n.DeckNexusURL = strings.TrimRight(strings.TrimSpace(n.DeckNexusURL), "/")
+		if n.DeckNexusURL != "" {
+			// Credentials are sent to this URL; plaintext HTTP is only
+			// acceptable to a loopback portal (local development).
+			if err := validateHTTPURL("decknexus_url", n.DeckNexusURL, false); err != nil {
+				return fmt.Errorf("network %q: %w", n.Name, err)
+			}
+		}
+	}
+
+	// The same domain/CIDR may be claimed by several networks (failover),
+	// but only with distinct priorities so the winner is unambiguous.
+	for domain, claims := range domainOwners {
+		if err := checkClaims("domain", domain, claims); err != nil {
+			return err
+		}
+	}
+	for pfx, claims := range cidrOwners {
+		if err := checkClaims("CIDR", pfx.String(), claims); err != nil {
+			return err
+		}
 	}
 
 	return nil
 }
 
-// Save validates and writes cfg as TOML to path (defaulting to DefaultConfigPath if empty) with 0600 permissions.
-func Save(path string, cfg *Config) error {
-	if path == "" {
-		var err error
-		path, err = DefaultConfigPath()
-		if err != nil {
-			return err
+type domainClaim struct {
+	name     string
+	priority int
+}
+
+func checkClaims(kind, what string, claims []domainClaim) error {
+	if len(claims) < 2 {
+		return nil
+	}
+	seen := make(map[int]string, len(claims))
+	for _, cl := range claims {
+		if prev, dup := seen[cl.priority]; dup {
+			return fmt.Errorf("%s %q assigned to both %q and %q with the same priority %d; set distinct priority values to make one primary and the other failover", kind, what, prev, cl.name, cl.priority)
+		}
+		seen[cl.priority] = cl.name
+	}
+	return nil
+}
+
+func validateListenAddr(key, addr string, allowNonLoopback bool) error {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return fmt.Errorf("%s %q must be host:port: %w", key, addr, err)
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 0 || port > 65535 {
+		return fmt.Errorf("%s %q has invalid port %q", key, addr, portStr)
+	}
+	if allowNonLoopback {
+		return nil
+	}
+	if host == "" || strings.EqualFold(host, "localhost") {
+		if host == "" {
+			return fmt.Errorf("%s %q binds all interfaces; the proxy is unauthenticated, so bind a loopback address or set proxy.allow_non_loopback = true", key, addr)
+		}
+		return nil
+	}
+	ip, err := netip.ParseAddr(host)
+	if err != nil {
+		return fmt.Errorf("%s host %q is not an IP address or localhost; bind a loopback IP or set proxy.allow_non_loopback = true", key, host)
+	}
+	if !ip.IsLoopback() {
+		return fmt.Errorf("%s %q is not a loopback address; the proxy is unauthenticated and would be an open proxy into every configured network — set proxy.allow_non_loopback = true to accept that", key, addr)
+	}
+	return nil
+}
+
+// validateHTTPURL checks that raw is an http(s) URL with a host. When
+// allowPlainHTTP is false, http is only accepted for loopback hosts.
+func validateHTTPURL(field, raw string, allowPlainHTTP bool) error {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return fmt.Errorf("%s %q is not a valid URL", field, raw)
+	}
+	switch u.Scheme {
+	case "https":
+		return nil
+	case "http":
+		if allowPlainHTTP || isLoopbackHost(u.Hostname()) {
+			return nil
+		}
+		return fmt.Errorf("%s %q uses plaintext http; credentials would be sent unencrypted (use https, or a loopback portal for local development)", field, raw)
+	default:
+		return fmt.Errorf("%s %q has unsupported scheme %q (want https)", field, raw, u.Scheme)
+	}
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.IsLoopback()
+}
+
+// ValidateDomain checks that d is a syntactically valid domain suffix.
+func ValidateDomain(d string) error {
+	if len(d) == 0 || len(d) > 253 {
+		return fmt.Errorf("invalid domain length")
+	}
+	for _, label := range strings.Split(d, ".") {
+		if !validLabelRe.MatchString(label) {
+			return fmt.Errorf("invalid label %q (letters, digits, hyphens; no leading/trailing hyphen)", label)
 		}
 	}
-	expandedPath, err := expandHome(path)
+	return nil
+}
+
+// Save validates and writes cfg as TOML to path (defaulting to
+// DefaultConfigPath if empty), atomically and with 0600 permissions.
+// env: auth_key references are written back as references, never expanded.
+func Save(path string, cfg *Config) error {
+	expandedPath, err := resolveConfigPath(path)
 	if err != nil {
 		return err
 	}
 	if err := cfg.normalizeAndValidate(); err != nil {
 		return err
 	}
-
-	var buf bytes.Buffer
-	if err := toml.NewEncoder(&buf).Encode(cfg); err != nil {
-		return fmt.Errorf("encode config: %w", err)
+	data, err := encodeConfig(cfg)
+	if err != nil {
+		return err
 	}
+	return writeFileAtomic(expandedPath, data)
+}
 
-	if err := os.MkdirAll(filepath.Dir(expandedPath), 0o700); err != nil {
+// encodeConfig renders cfg as TOML with env: references restored.
+func encodeConfig(cfg *Config) ([]byte, error) {
+	clone := *cfg
+	clone.Networks = make([]NetworkConfig, len(cfg.Networks))
+	for i, n := range cfg.Networks {
+		if n.authKeyRef != "" {
+			n.AuthKey = n.authKeyRef
+		}
+		clone.Networks[i] = n
+	}
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(&clone); err != nil {
+		return nil, fmt.Errorf("encode config: %w", err)
+	}
+	return buf.Bytes(), nil
+}
+
+// writeFileAtomic writes data to path via a same-directory temp file,
+// fsync, and rename, so a crash never leaves a truncated config. The
+// result always has 0600 permissions, even if the file existed before.
+func writeFileAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
-	if err := os.WriteFile(expandedPath, buf.Bytes(), 0o600); err != nil {
-		return fmt.Errorf("write config %q: %w", expandedPath, err)
+	tmp, err := os.CreateTemp(dir, ".netmuxor-config-*")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // no-op after successful rename
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("chmod temp config: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("sync temp config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp config: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("replace config %q: %w", path, err)
+	}
+	// Best-effort directory fsync so the rename itself is durable.
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	return nil
 }
 
-// UpsertNetwork loads path (or initializes default config if missing), inserts or replaces netCfg by Name, and saves.
-func UpsertNetwork(path string, netCfg NetworkConfig) (*Config, error) {
+func resolveConfigPath(path string) (string, error) {
 	if path == "" {
 		var err error
 		path, err = DefaultConfigPath()
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 	}
-	expandedPath, err := expandHome(path)
+	return expandHome(path)
+}
+
+// UpsertNetwork loads path (or initializes a default config if missing),
+// inserts or replaces netCfg by Name, and saves. When the existing file
+// uses the conventional layout (flat [[networks]] tables), only that
+// network's table is rewritten and the rest of the file — comments,
+// ordering, env: references — is preserved byte-for-byte. Otherwise it
+// falls back to a full re-encode (env: references still preserved).
+func UpsertNetwork(path string, netCfg NetworkConfig) (*Config, error) {
+	expandedPath, err := resolveConfigPath(path)
 	if err != nil {
 		return nil, err
 	}
 
+	raw, readErr := os.ReadFile(expandedPath)
+	if readErr != nil && !errors.Is(readErr, os.ErrNotExist) {
+		return nil, fmt.Errorf("read config %q: %w", expandedPath, readErr)
+	}
+
 	var cfg *Config
-	if _, err := os.Stat(expandedPath); err == nil {
-		cfg, err = Load(expandedPath)
+	if readErr == nil {
+		cfg, err = Parse(raw)
 		if err != nil {
 			return nil, err
 		}
-	} else if errors.Is(err, os.ErrNotExist) {
+	} else {
 		cfg = &Config{
 			Proxy: ProxyConfig{
 				Socks5Addr: DefaultSocks5Addr,
@@ -294,8 +538,6 @@ func UpsertNetwork(path string, netCfg NetworkConfig) (*Config, error) {
 				Fallback:   FallbackDirect,
 			},
 		}
-	} else {
-		return nil, fmt.Errorf("stat config %q: %w", expandedPath, err)
 	}
 
 	replaced := false
@@ -310,17 +552,199 @@ func UpsertNetwork(path string, netCfg NetworkConfig) (*Config, error) {
 		cfg.Networks = append(cfg.Networks, netCfg)
 	}
 
-	if err := Save(expandedPath, cfg); err != nil {
+	if err := cfg.normalizeAndValidate(); err != nil {
+		return nil, err
+	}
+
+	if readErr == nil {
+		if edited, ok := editNetworkTable(raw, cfg, netCfg.Name); ok {
+			// The edited document must parse back to the same set of
+			// networks, or we fall back to a full re-encode.
+			if reparsed, err := Parse(edited); err == nil && sameNetworkNames(reparsed, cfg) {
+				if err := writeFileAtomic(expandedPath, edited); err != nil {
+					return nil, err
+				}
+				return cfg, nil
+			}
+		}
+	}
+
+	data, err := encodeConfig(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := writeFileAtomic(expandedPath, data); err != nil {
 		return nil, err
 	}
 	return cfg, nil
 }
 
-// NormalizeDomain lowercases a domain/suffix and strips leading/trailing dots and spaces.
+func sameNetworkNames(a, b *Config) bool {
+	if len(a.Networks) != len(b.Networks) {
+		return false
+	}
+	names := make(map[string]bool, len(a.Networks))
+	for _, n := range a.Networks {
+		names[n.Name] = true
+	}
+	for _, n := range b.Networks {
+		if !names[n.Name] {
+			return false
+		}
+	}
+	return true
+}
+
+// editNetworkTable rewrites (or appends) the [[networks]] table for the
+// named network in a conventionally laid-out config, preserving every
+// other byte. It reports false when the layout is not recognized (inline
+// networks array, dotted keys, sub-tables inside a network, ...).
+func editNetworkTable(raw []byte, cfg *Config, name string) ([]byte, bool) {
+	var target *NetworkConfig
+	for i := range cfg.Networks {
+		if cfg.Networks[i].Name == name {
+			target = &cfg.Networks[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, false
+	}
+	block, err := encodeNetworkTable(*target)
+	if err != nil {
+		return nil, false
+	}
+
+	lines := strings.SplitAfter(string(raw), "\n")
+	type section struct {
+		start, end int // line range [start,end)
+		header     string
+	}
+	var sections []section
+	cur := section{start: 0, header: ""}
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			if !strings.HasSuffix(trimmed, "]") {
+				return nil, false // multi-line or malformed header
+			}
+			cur.end = i
+			sections = append(sections, cur)
+			cur = section{start: i, header: trimmed}
+		}
+	}
+	cur.end = len(lines)
+	sections = append(sections, cur)
+
+	networkIdx := 0
+	for _, sec := range sections {
+		if sec.header == "" {
+			// Top-level keys: an inline `networks = [...]` is not editable.
+			for _, line := range lines[sec.start:sec.end] {
+				if k, _, ok := splitKey(line); ok && k == "networks" {
+					return nil, false
+				}
+			}
+			continue
+		}
+		if sec.header != "[[networks]]" {
+			continue
+		}
+		// Identify this table by its name key; bail on anything fancy.
+		tableName := ""
+		for _, line := range lines[sec.start+1 : sec.end] {
+			k, v, ok := splitKey(line)
+			if !ok {
+				continue
+			}
+			if strings.Contains(k, ".") {
+				return nil, false
+			}
+			if k == "name" {
+				unq, err := strconv.Unquote(strings.TrimSpace(v))
+				if err != nil {
+					return nil, false
+				}
+				tableName = unq
+			}
+		}
+		if tableName == "" {
+			return nil, false
+		}
+		if tableName == name {
+			var b strings.Builder
+			for _, line := range lines[:sec.start] {
+				b.WriteString(line)
+			}
+			b.WriteString(block)
+			for _, line := range lines[sec.end:] {
+				b.WriteString(line)
+			}
+			return []byte(b.String()), true
+		}
+		networkIdx++
+	}
+	_ = networkIdx
+
+	// Not present yet: append a new table at the end.
+	var b strings.Builder
+	b.Write(raw)
+	if len(raw) > 0 && !strings.HasSuffix(string(raw), "\n") {
+		b.WriteString("\n")
+	}
+	b.WriteString("\n")
+	b.WriteString(block)
+	return []byte(b.String()), true
+}
+
+// splitKey extracts the key and raw value from a `key = value` line,
+// ignoring comments and blank lines.
+func splitKey(line string) (key, value string, ok bool) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return "", "", false
+	}
+	eq := strings.Index(trimmed, "=")
+	if eq < 0 {
+		return "", "", false
+	}
+	return strings.TrimSpace(trimmed[:eq]), strings.TrimSpace(trimmed[eq+1:]), true
+}
+
+// encodeNetworkTable renders one [[networks]] table.
+func encodeNetworkTable(n NetworkConfig) (string, error) {
+	if n.authKeyRef != "" {
+		n.AuthKey = n.authKeyRef
+	}
+	// Encode via a wrapper so BurntSushi emits [[networks]] for us, then
+	// keep only that table.
+	wrapper := struct {
+		Networks []NetworkConfig `toml:"networks"`
+	}{Networks: []NetworkConfig{n}}
+	var buf bytes.Buffer
+	if err := toml.NewEncoder(&buf).Encode(wrapper); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+// NormalizeDomain lowercases a domain/suffix and strips a leading "*."
+// wildcard, leading/trailing dots, and spaces.
 func NormalizeDomain(d string) string {
 	d = strings.TrimSpace(strings.ToLower(d))
+	d = strings.TrimPrefix(d, "*.")
 	d = strings.Trim(d, ".")
 	return d
+}
+
+// SortedNetworkNames returns network names in deterministic order.
+func SortedNetworkNames(networks []NetworkConfig) []string {
+	names := make([]string, len(networks))
+	for i, n := range networks {
+		names[i] = n.Name
+	}
+	sort.Strings(names)
+	return names
 }
 
 func expandHome(p string) (string, error) {

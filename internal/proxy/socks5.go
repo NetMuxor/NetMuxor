@@ -8,7 +8,8 @@ import (
 	"io"
 	"net"
 	"strconv"
-	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"netmuxor/internal/mux"
@@ -25,10 +26,30 @@ const (
 
 	repSucceeded           = 0x00
 	repGeneralFailure      = 0x01
+	repNotAllowed          = 0x02
+	repHostUnreachable     = 0x04
 	repConnectionRefused   = 0x05
 	repCommandNotSupported = 0x07
 	repAtypNotSupported    = 0x08
 )
+
+// handshakeTimeout bounds the SOCKS5 greeting/request exchange so a
+// stalled client cannot hold a goroutine forever. Atomic so tests can
+// shrink it without racing server goroutines.
+var handshakeTimeoutNanos atomic.Int64
+
+// relayGrace bounds how long the surviving direction of a relay may
+// run after the other side EOFs, so half-closed connections cannot
+// hang forever. Established idle flows are not timed out.
+var relayGraceNanos atomic.Int64
+
+func init() {
+	handshakeTimeoutNanos.Store(int64(10 * time.Second))
+	relayGraceNanos.Store(int64(60 * time.Second))
+}
+
+func handshakeTimeout() time.Duration { return time.Duration(handshakeTimeoutNanos.Load()) }
+func relayGrace() time.Duration       { return time.Duration(relayGraceNanos.Load()) }
 
 // SOCKS5Server serves RFC 1928 SOCKS5 CONNECT requests via a mux.Router.
 type SOCKS5Server struct {
@@ -60,6 +81,7 @@ func (s *SOCKS5Server) Serve(ctx context.Context, ln net.Listener) error {
 
 func (s *SOCKS5Server) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout()))
 
 	// 1. Greeting: VER | NMETHODS | METHODS...
 	var hdr [2]byte
@@ -123,7 +145,7 @@ func (s *SOCKS5Server) handleConn(ctx context.Context, conn net.Conn) {
 	upstream, err := s.router.Dial(dialCtx, "tcp", targetAddr)
 	if err != nil {
 		s.errLog("socks5 dial %s failed: %v", targetAddr, err)
-		_ = writeSOCKS5Reply(conn, repConnectionRefused)
+		_ = writeSOCKS5Reply(conn, socks5ReplyForError(err))
 		return
 	}
 	defer upstream.Close()
@@ -131,6 +153,7 @@ func (s *SOCKS5Server) handleConn(ctx context.Context, conn net.Conn) {
 	if err := writeSOCKS5Reply(conn, repSucceeded); err != nil {
 		return
 	}
+	_ = conn.SetDeadline(time.Time{})
 
 	relayBidirectional(conn, upstream)
 }
@@ -190,6 +213,11 @@ func DialSOCKS5(ctx context.Context, proxyAddr, targetHost string, targetPort ui
 			_ = conn.Close()
 		}
 	}()
+	if deadline, has := ctx.Deadline(); has {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
+	}
 
 	// Greeting: VER=5, NMETHODS=1, METHOD=NOAUTH
 	if _, err := conn.Write([]byte{socks5Version, 1, authNoAuth}); err != nil {
@@ -242,21 +270,50 @@ func DialSOCKS5(ctx context.Context, proxyAddr, targetHost string, targetPort ui
 		return nil, fmt.Errorf("socks5 drain bound port: %w", err)
 	}
 
+	_ = conn.SetDeadline(time.Time{})
 	ok = true
 	return conn, nil
 }
 
+// socks5ReplyForError maps a dial error to the closest RFC 1928 reply
+// code, so clients can tell "no route / not allowed" apart from a
+// refused connection on a reachable host.
+func socks5ReplyForError(err error) byte {
+	switch {
+	case errors.Is(err, mux.ErrNoRoute):
+		return repNotAllowed
+	case errors.Is(err, mux.ErrNetworkUnavailable):
+		return repHostUnreachable
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return repConnectionRefused
+	default:
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return repHostUnreachable
+		}
+		return repGeneralFailure
+	}
+}
+
 func relayBidirectional(a, b net.Conn) {
-	var wg sync.WaitGroup
-	wg.Add(2)
+	done := make(chan struct{}, 2)
 	copyHalf := func(dst, src net.Conn) {
-		defer wg.Done()
 		_, _ = io.Copy(dst, src)
 		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = cw.CloseWrite()
 		}
+		done <- struct{}{}
 	}
 	go copyHalf(a, b)
 	go copyHalf(b, a)
-	wg.Wait()
+	<-done
+	// One direction finished. Give the other a bounded grace period to
+	// drain, then force-close so a peer that never EOFs cannot pin the
+	// connection (and its goroutines) forever.
+	timer := time.AfterFunc(relayGrace(), func() {
+		_ = a.Close()
+		_ = b.Close()
+	})
+	<-done
+	timer.Stop()
 }
