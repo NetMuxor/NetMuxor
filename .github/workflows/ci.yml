@@ -30,3 +30,9 @@ jobs:
         run: go test -race ./...
       - name: build
         run: go build -o /tmp/netmuxor ./cmd/netmuxor
+      - name: cmake build + install
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          cmake --install build --prefix "$RUNNER_TEMP/netmuxor-prefix"
+          "$RUNNER_TEMP/netmuxor-prefix/bin/netmuxor" version
