@@ -23,6 +23,16 @@ NetMuxor is a single-binary Headscale/Tailscale userspace muxer written in Go. I
 go build -o bin/netmuxor ./cmd/netmuxor
 ```
 
+Or with CMake, which installs to `/usr/local/bin` by default:
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+sudo cmake --install build   # -> /usr/local/bin/netmuxor
+```
+
+`ctest --test-dir build` runs the Go test suite; `sudo cmake --build build --target uninstall` removes the installed files. Override the destination with `-DCMAKE_INSTALL_PREFIX=/some/prefix` at configure time.
+
 ### 2. Configure
 
 Generate a starter config at `~/.config/netmuxor/config.toml` (or copy `config.example.toml`):

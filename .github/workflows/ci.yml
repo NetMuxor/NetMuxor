@@ -11,9 +11,15 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      # This is a SHA-256 object-format repository. Older
+      # actions/checkout inits a SHA-1 repo and then cannot fetch the
+      # 64-char commit ids ("couldn't find remote ref"); v6+ handles
+      # it, and GIT_DEFAULT_HASH keeps any plain `git init` honest.
+      GIT_DEFAULT_HASH: sha256
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
       - name: gofmt
@@ -30,3 +36,9 @@ jobs:
         run: go test -race ./...
       - name: build
         run: go build -o /tmp/netmuxor ./cmd/netmuxor
+      - name: cmake build + install
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          cmake --install build --prefix "$RUNNER_TEMP/netmuxor-prefix"
+          "$RUNNER_TEMP/netmuxor-prefix/bin/netmuxor" version
