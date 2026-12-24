@@ -222,3 +222,30 @@ func TestManagerCloseIdempotent(t *testing.T) {
 		t.Fatalf("second Close: %v", err)
 	}
 }
+
+func TestManagerReloadDNSChangeRequiresRestart(t *testing.T) {
+	dir := t.TempDir()
+	m := testManager(t, baseCfg(dir), map[string]*fakeNode{"good": {status: runningStatus()}, "bad": {}})
+	if _, err := m.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	// Discovered host IPs are retained for DNS synthesis.
+	if ips, network, known := m.Router().LookupHostIPs("box"); !known || network != "good" ||
+		len(ips) != 1 || ips[0].String() != "100.64.0.5" {
+		t.Errorf("LookupHostIPs(box) = %v, %q, %v", ips, network, known)
+	}
+
+	for _, mutate := range []func(*config.Config){
+		func(c *config.Config) { addr := "127.0.0.1:2053"; c.Proxy.DNSListen = &addr },
+		func(c *config.Config) { empty := ""; c.Proxy.DNSListen = &empty },
+		func(c *config.Config) { c.Proxy.DNSUpstream = "9.9.9.9:53" },
+	} {
+		newCfg := baseCfg(dir)
+		mutate(newCfg)
+		if err := m.Reload(context.Background(), newCfg); err == nil {
+			t.Error("DNS listener/upstream change must require restart")
+		}
+	}
+}

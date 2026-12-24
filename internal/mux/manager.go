@@ -331,6 +331,26 @@ func discoverRoutes(st *ipnstate.Status) DiscoveredRoutes {
 		seenHost[h] = true
 		out.Hosts = append(out.Hosts, h)
 	}
+	addHostIPs := func(h string, ips []netip.Addr) {
+		h = config.NormalizeDomain(h)
+		if h == "" || len(ips) == 0 {
+			return
+		}
+		if out.HostIPs == nil {
+			out.HostIPs = make(map[string][]netip.Addr)
+		}
+		seen := make(map[netip.Addr]bool, len(out.HostIPs[h]))
+		for _, ip := range out.HostIPs[h] {
+			seen[ip] = true
+		}
+		for _, ip := range ips {
+			ip = ip.Unmap()
+			if !seen[ip] {
+				seen[ip] = true
+				out.HostIPs[h] = append(out.HostIPs[h], ip)
+			}
+		}
+	}
 	addPrefix := func(p netip.Prefix) {
 		p = p.Masked()
 		if p.Bits() == 0 || seenPrefix[p] {
@@ -345,10 +365,12 @@ func discoverRoutes(st *ipnstate.Status) DiscoveredRoutes {
 		}
 		if ps.DNSName != "" {
 			addHost(ps.DNSName)
+			addHostIPs(ps.DNSName, ps.TailscaleIPs)
 			// Short name ("box" for box.<suffix>) so bare hostnames
 			// route too instead of falling through to direct.
 			if label, _, ok := strings.Cut(config.NormalizeDomain(ps.DNSName), "."); ok {
 				addHost(label)
+				addHostIPs(label, ps.TailscaleIPs)
 			}
 		}
 		for _, ip := range ps.TailscaleIPs {
@@ -366,6 +388,9 @@ func discoverRoutes(st *ipnstate.Status) DiscoveredRoutes {
 	}
 	for _, rec := range st.ExtraRecords {
 		addHost(rec.Name)
+		if ip, err := netip.ParseAddr(strings.TrimSpace(rec.Value)); err == nil {
+			addHostIPs(rec.Name, []netip.Addr{ip})
+		}
 	}
 
 	sort.Strings(out.Hosts)
@@ -393,6 +418,15 @@ func (m *Manager) Reload(ctx context.Context, newCfg *config.Config) error {
 	}
 	if newCfg.Proxy.HTTPAddr != m.cfg.Proxy.HTTPAddr {
 		restart = append(restart, "proxy.http_addr")
+	}
+	if newAddr, newOn := newCfg.Proxy.DNSListenAddr(); func() bool {
+		oldAddr, oldOn := m.cfg.Proxy.DNSListenAddr()
+		return newAddr != oldAddr || newOn != oldOn
+	}() {
+		restart = append(restart, "proxy.dns_listen")
+	}
+	if newCfg.Proxy.DNSUpstream != m.cfg.Proxy.DNSUpstream {
+		restart = append(restart, "proxy.dns_upstream")
 	}
 	if newCfg.ControlSocket != m.cfg.ControlSocket {
 		restart = append(restart, "control_socket")

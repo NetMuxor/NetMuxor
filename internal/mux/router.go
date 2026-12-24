@@ -52,6 +52,10 @@ type DiscoveredRoutes struct {
 	Domains []string
 	Hosts   []string
 	CIDRs   []netip.Prefix
+	// HostIPs maps exact hostnames (full and short) to their known
+	// addresses, so the DNS mux can synthesize A/AAAA answers without
+	// depending on MagicDNS being enabled on that network.
+	HostIPs map[string][]netip.Addr
 }
 
 // NetworkHealth is the router's view of one network's backend state.
@@ -125,6 +129,15 @@ type routerState struct {
 	cidr     []routeRule // best first
 	health   map[string]NetworkHealth
 	fallback string
+	// hostIPs maps an exact hostname to the networks that know its
+	// addresses, best (lowest priority) first.
+	hostIPs map[string][]hostIPEntry
+}
+
+type hostIPEntry struct {
+	network  string
+	priority int
+	ips      []netip.Addr
 }
 
 // Router resolves hostnames and IP addresses to a matching network
@@ -136,6 +149,11 @@ type Router struct {
 	mu     sync.RWMutex
 	state  *routerState
 	direct Dialer
+	// generation increments whenever the effective route table
+	// actually changes (not on every refresh tick), so caches keyed
+	// on routing decisions can invalidate precisely.
+	generation  uint64
+	fingerprint string
 }
 
 // NewRouter builds a Router from network configs, network dialers, and fallback mode ("direct" or "reject").
@@ -228,15 +246,110 @@ func (r *Router) Update(networks []config.NetworkConfig, dialers map[string]Dial
 				priority: n.Priority, source: SourceDiscovered, specificity: pfx.Bits(),
 			})
 		}
+		for host, ips := range disc.HostIPs {
+			norm := config.NormalizeDomain(host)
+			if norm == "" || config.ValidateDomain(norm) != nil || len(ips) == 0 {
+				continue
+			}
+			if st.hostIPs == nil {
+				st.hostIPs = make(map[string][]hostIPEntry)
+			}
+			st.hostIPs[norm] = append(st.hostIPs[norm], hostIPEntry{
+				network: n.Name, priority: n.Priority,
+				ips: append([]netip.Addr(nil), ips...),
+			})
+		}
 	}
 
 	sortRules(st.rules)
 	sortRules(st.cidr)
+	for _, entries := range st.hostIPs {
+		sort.SliceStable(entries, func(i, j int) bool {
+			if entries[i].priority != entries[j].priority {
+				return entries[i].priority < entries[j].priority
+			}
+			return entries[i].network < entries[j].network
+		})
+	}
 
+	fp := st.fingerprint()
 	r.mu.Lock()
+	if fp != r.fingerprint {
+		r.fingerprint = fp
+		r.generation++
+	}
 	r.state = st
 	r.mu.Unlock()
 	return nil
+}
+
+// fingerprint is a deterministic digest of everything that affects a
+// routing or DNS answer, used to detect real table changes.
+func (st *routerState) fingerprint() string {
+	var b strings.Builder
+	b.WriteString(st.fallback)
+	b.WriteByte(0)
+	writeRules := func(rules []routeRule) {
+		for _, rule := range rules {
+			fmt.Fprintf(&b, "%s|%s|%s|%d|%s;", rule.kind, rule.domain, rule.prefix, rule.priority, rule.network)
+		}
+		b.WriteByte(0)
+	}
+	writeRules(st.rules)
+	writeRules(st.cidr)
+	hosts := make([]string, 0, len(st.hostIPs))
+	for h := range st.hostIPs {
+		hosts = append(hosts, h)
+	}
+	sort.Strings(hosts)
+	for _, h := range hosts {
+		for _, e := range st.hostIPs[h] {
+			fmt.Fprintf(&b, "%s@%s/%d=", h, e.network, e.priority)
+			for _, ip := range e.ips {
+				b.WriteString(ip.String())
+				b.WriteByte(',')
+			}
+			b.WriteByte(';')
+		}
+	}
+	b.WriteByte(0)
+	names := make([]string, 0, len(st.health))
+	for name := range st.health {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		fmt.Fprintf(&b, "%s=%s;", name, st.health[name].State)
+	}
+	return b.String()
+}
+
+// Generation returns a counter that increments whenever the effective
+// route table changes. Caches of routing-dependent answers (DNS)
+// compare it to avoid serving stale routes after a reload/refresh.
+func (r *Router) Generation() uint64 {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.generation
+}
+
+// LookupHostIPs returns the known addresses for an exact hostname
+// (discovered peer/self/extra-record), preferring the lowest-priority
+// network that is currently dialable. known is false when no network
+// knows the host's addresses.
+func (r *Router) LookupHostIPs(host string) (ips []netip.Addr, network string, known bool) {
+	st, _ := r.snapshot()
+	entries := st.hostIPs[config.NormalizeDomain(host)]
+	if len(entries) == 0 {
+		return nil, "", false
+	}
+	for _, e := range entries {
+		if st.health[e.network].dialable() {
+			return append([]netip.Addr(nil), e.ips...), e.network, true
+		}
+	}
+	e := entries[0]
+	return append([]netip.Addr(nil), e.ips...), e.network, true
 }
 
 // sortRules orders best-first: most specific, then config before
@@ -379,21 +492,33 @@ func (r *Router) Resolve(hostOrAddr string) (string, Dialer, error) {
 // skipped in favour of a healthy candidate, or fail fast with the
 // state (and auth URL, when known) instead of hanging.
 func (r *Router) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
+	conn, _, err := r.DialVia(ctx, extractHost(addr), network, addr)
+	return conn, err
+}
+
+// DialVia dials addr through the network that routeHost routes to.
+// It differs from Dial when the address to dial is not the host being
+// routed — e.g. the DNS mux forwards a query for db.hs1.internal to
+// that network's MagicDNS resolver at 100.100.100.100:53. Failover,
+// health skipping, and fallback semantics are identical to Dial, and
+// the returned network name is the one that served the dial ("direct"
+// for the fallback).
+func (r *Router) DialVia(ctx context.Context, routeHost, network, addr string) (net.Conn, string, error) {
 	st, direct := r.snapshot()
-	host := extractHost(addr)
+	host := extractHost(routeHost)
 	if host == "" {
-		return nil, fmt.Errorf("empty host in %q", addr)
+		return nil, "", fmt.Errorf("empty host in %q", routeHost)
 	}
 	cands := st.candidates(host)
 	if len(cands) == 0 {
 		if st.fallback == config.FallbackDirect {
 			conn, err := direct.Dial(ctx, network, addr)
 			if err != nil {
-				return nil, fmt.Errorf("dial %s direct: %w", addr, err)
+				return nil, "", fmt.Errorf("dial %s direct: %w", addr, err)
 			}
-			return conn, nil
+			return conn, "direct", nil
 		}
-		return nil, fmt.Errorf("%w %q (fallback=reject)", ErrNoRoute, host)
+		return nil, "", fmt.Errorf("%w %q (fallback=reject)", ErrNoRoute, host)
 	}
 
 	// Failover is only safe among equally-specific claims: falling back
@@ -411,11 +536,11 @@ func (r *Router) Dial(ctx context.Context, network, addr string) (net.Conn, erro
 		tried++
 		conn, err := c.dialer.Dial(ctx, network, addr)
 		if err == nil {
-			return conn, nil
+			return conn, c.Network, nil
 		}
 		lastErr = fmt.Errorf("dial %s via network %q: %w", addr, c.Network, err)
 		if ctx.Err() != nil {
-			return nil, lastErr
+			return nil, "", lastErr
 		}
 	}
 	if tried == 0 {
@@ -425,9 +550,9 @@ func (r *Router) Dial(ctx context.Context, network, addr string) (net.Conn, erro
 		if h.AuthURL != "" {
 			err = fmt.Errorf("%w; authenticate at %s", err, h.AuthURL)
 		}
-		return nil, err
+		return nil, "", err
 	}
-	return nil, lastErr
+	return nil, "", lastErr
 }
 
 // Fallback returns the current fallback mode.
