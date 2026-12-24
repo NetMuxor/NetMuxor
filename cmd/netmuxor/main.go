@@ -30,7 +30,7 @@ import (
 // version is stamped at build time via -ldflags "-X main.version=..."
 // (CMake does this from the project version); this default applies to
 // plain `go build`.
-var version = "0.2.0"
+var version = "0.3.0"
 
 func main() {
 	if len(os.Args) < 2 {
@@ -84,7 +84,7 @@ Usage:
   netmuxor <command> [flags]
 
 Commands:
-  up         Start embedded tsnet nodes and unified SOCKS5 + HTTP/PAC proxies
+  up         Start embedded tsnet nodes and unified SOCKS5 + HTTP/PAC + DNS proxies
   status     Show live status of managed networks from the running daemon
   route      Explain which network a host/IP would route through, and why
   reload     Ask the running daemon to re-read config.toml and apply it live
@@ -135,6 +135,26 @@ func runUp(args []string) error {
 		return fmt.Errorf("listen HTTP %q: %w", cfg.Proxy.HTTPAddr, err)
 	}
 	defer httpLn.Close()
+
+	dnsAddr, dnsEnabled := cfg.Proxy.DNSListenAddr()
+	var dnsUDP *net.UDPConn
+	var dnsTCP net.Listener
+	if dnsEnabled {
+		udpAddr, err := net.ResolveUDPAddr("udp", dnsAddr)
+		if err != nil {
+			return fmt.Errorf("resolve DNS listen %q: %w", dnsAddr, err)
+		}
+		dnsUDP, err = net.ListenUDP("udp", udpAddr)
+		if err != nil {
+			return fmt.Errorf("listen DNS %q (udp): %w", dnsAddr, err)
+		}
+		defer dnsUDP.Close()
+		dnsTCP, err = net.Listen("tcp", dnsAddr)
+		if err != nil {
+			return fmt.Errorf("listen DNS %q (tcp): %w", dnsAddr, err)
+		}
+		defer dnsTCP.Close()
+	}
 
 	reload := func(rctx context.Context) error {
 		newCfg, err := config.Load(resolvedCfgPath)
@@ -198,7 +218,7 @@ func runUp(args []string) error {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
-	errCh := make(chan error, 2)
+	errCh := make(chan error, 4)
 	go func() {
 		if err := socksSrv.Serve(ctx, socksLn); err != nil {
 			errCh <- fmt.Errorf("socks5 server: %w", err)
@@ -209,9 +229,27 @@ func runUp(args []string) error {
 			errCh <- fmt.Errorf("http proxy server: %w", err)
 		}
 	}()
+	if dnsEnabled {
+		dnsSrv := proxy.NewDNSServer(router, cfg.Proxy.DNSUpstreamAddr(), func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, "[netmuxor/dns] "+format+"\n", args...)
+		})
+		go func() {
+			if err := dnsSrv.ServeUDP(ctx, dnsUDP); err != nil {
+				errCh <- fmt.Errorf("dns server (udp): %w", err)
+			}
+		}()
+		go func() {
+			if err := dnsSrv.ServeTCP(ctx, dnsTCP); err != nil {
+				errCh <- fmt.Errorf("dns server (tcp): %w", err)
+			}
+		}()
+	}
 
 	fmt.Fprintf(os.Stderr, "[netmuxor] SOCKS5 listening on %s\n", cfg.Proxy.Socks5Addr)
 	fmt.Fprintf(os.Stderr, "[netmuxor] HTTP/PAC listening on http://%s/proxy.pac\n", cfg.Proxy.HTTPAddr)
+	if dnsEnabled {
+		fmt.Fprintf(os.Stderr, "[netmuxor] DNS mux listening on %s (udp+tcp, upstream %s)\n", dnsAddr, cfg.Proxy.DNSUpstreamAddr())
+	}
 	fmt.Fprintf(os.Stderr, "[netmuxor] control socket at %s (fallback=%s)\n", cfg.ControlSocket, cfg.Proxy.Fallback)
 
 	var runErr error
@@ -222,6 +260,12 @@ func runUp(args []string) error {
 	}
 
 	_ = socksLn.Close()
+	if dnsUDP != nil {
+		_ = dnsUDP.Close()
+	}
+	if dnsTCP != nil {
+		_ = dnsTCP.Close()
+	}
 	shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	_ = httpSrv.Shutdown(shutCtx)
@@ -248,6 +292,11 @@ func runStatus(args []string) error {
 		return err
 	}
 
+	if dnsAddr, enabled := cfg.Proxy.DNSListenAddr(); enabled {
+		fmt.Printf("DNS mux: %s (udp+tcp, upstream %s, fallback=%s)\n", dnsAddr, cfg.Proxy.DNSUpstreamAddr(), cfg.Proxy.Fallback)
+	} else {
+		fmt.Println("DNS mux: disabled (proxy.dns_listen = \"\")")
+	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "NETWORK\tSTATE\tPEERS\tIPS\tROUTES\tAUTH / NOTE")
 	for _, st := range statuses {
@@ -803,6 +852,9 @@ const starterConfigTemplate = `# NetMuxor configuration
 [proxy]
 socks5_addr = "127.0.0.1:1055"
 http_addr   = "127.0.0.1:1056"
+dns_listen  = "127.0.0.1:1053" # DNS mux (udp+tcp); "" disables it
+# dns_upstream = "1.1.1.1" # resolver for unmatched names when
+# fallback = "direct" (default: first nameserver in /etc/resolv.conf)
 fallback    = "direct" # "direct" (OS stack / primary tailscaled) or "reject"
 # The proxies are unauthenticated; non-loopback binds require:
 # allow_non_loopback = true

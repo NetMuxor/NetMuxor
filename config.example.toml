@@ -11,10 +11,16 @@ state_dir = "~/.local/share/netmuxor"
 # verbose = true # per-network tsnet debug logging
 
 [proxy]
-socks5_addr = "127.0.0.1:1055"
+socks5_addr = "127.0.0.1:1055" # TCP CONNECT + UDP ASSOCIATE
 http_addr   = "127.0.0.1:1056"
+dns_listen  = "127.0.0.1:1053" # DNS mux (udp+tcp); "" disables it
+# dns_upstream = "1.1.1.1"     # resolver for unmatched names when
+#                              # fallback = "direct" (host or host:port;
+#                              # default: first nameserver in
+#                              # /etc/resolv.conf, else 1.1.1.1:53).
+#                              # Never consulted when fallback = "reject".
 fallback    = "direct"
-# The proxies are unauthenticated. Non-loopback binds are refused
+# The proxies and DNS mux are unauthenticated. Non-loopback binds are refused
 # unless you explicitly accept an open proxy into every network:
 # allow_non_loopback = true
 

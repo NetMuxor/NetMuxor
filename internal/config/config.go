@@ -20,8 +20,12 @@ import (
 const (
 	DefaultSocks5Addr = "127.0.0.1:1055"
 	DefaultHTTPAddr   = "127.0.0.1:1056"
-	FallbackDirect    = "direct"
-	FallbackReject    = "reject"
+	DefaultDNSAddr    = "127.0.0.1:1053"
+	// DefaultDNSUpstream is used when neither proxy.dns_upstream nor a
+	// nameserver in /etc/resolv.conf is available.
+	DefaultDNSUpstream = "1.1.1.1:53"
+	FallbackDirect     = "direct"
+	FallbackReject     = "reject"
 )
 
 var (
@@ -38,15 +42,69 @@ type Config struct {
 	Networks      []NetworkConfig `toml:"networks"`
 }
 
-// ProxyConfig configures the unified SOCKS5 and HTTP/PAC listeners.
+// ProxyConfig configures the unified SOCKS5, HTTP/PAC, and DNS mux
+// listeners.
 type ProxyConfig struct {
 	Socks5Addr string `toml:"socks5_addr"`
 	HTTPAddr   string `toml:"http_addr"`
 	Fallback   string `toml:"fallback"`
+	// DNSListen is the DNS mux listener (UDP + TCP). Nil means the
+	// default (DefaultDNSAddr); an explicitly empty string disables
+	// the DNS mux entirely.
+	DNSListen *string `toml:"dns_listen,omitempty"`
+	// DNSUpstream is the resolver unmatched names are forwarded to
+	// when fallback = "direct" (host or host:port). Empty means the
+	// first nameserver in /etc/resolv.conf, else DefaultDNSUpstream.
+	// It is never consulted when fallback = "reject".
+	DNSUpstream string `toml:"dns_upstream,omitempty"`
 	// AllowNonLoopback must be set explicitly before either proxy listener
 	// may bind a non-loopback address. The proxies are unauthenticated, so
 	// a non-loopback bind is an open proxy into every configured network.
 	AllowNonLoopback bool `toml:"allow_non_loopback,omitempty"`
+}
+
+// DNSListenAddr returns the effective DNS mux listen address and
+// whether the DNS mux is enabled.
+func (p *ProxyConfig) DNSListenAddr() (string, bool) {
+	if p.DNSListen == nil {
+		return DefaultDNSAddr, true
+	}
+	addr := strings.TrimSpace(*p.DNSListen)
+	if addr == "" {
+		return "", false
+	}
+	return addr, true
+}
+
+// DNSUpstreamAddr returns the effective upstream resolver (host:port)
+// for fallback = "direct" DNS forwarding.
+func (p *ProxyConfig) DNSUpstreamAddr() string {
+	if p.DNSUpstream != "" {
+		return p.DNSUpstream
+	}
+	return DefaultDNSUpstreamFromResolvConf()
+}
+
+// DefaultDNSUpstreamFromResolvConf returns the first nameserver in
+// /etc/resolv.conf as host:port, or DefaultDNSUpstream.
+func DefaultDNSUpstreamFromResolvConf() string {
+	return dnsUpstreamFromResolvConf("/etc/resolv.conf")
+}
+
+func dnsUpstreamFromResolvConf(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return DefaultDNSUpstream
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "nameserver" {
+			if ip, err := netip.ParseAddr(fields[1]); err == nil {
+				return net.JoinHostPort(ip.String(), "53")
+			}
+		}
+	}
+	return DefaultDNSUpstream
 }
 
 // NetworkConfig defines a single embedded tsnet node and its routed domains/CIDRs.
@@ -178,6 +236,23 @@ func (c *Config) normalizeAndValidate() error {
 	}
 	if c.Proxy.Socks5Addr == c.Proxy.HTTPAddr {
 		return fmt.Errorf("proxy.socks5_addr and proxy.http_addr must differ (both %q)", c.Proxy.Socks5Addr)
+	}
+	if dnsAddr, enabled := c.Proxy.DNSListenAddr(); enabled {
+		// The DNS mux is an unauthenticated open resolver into every
+		// configured network; same loopback guard as the proxies.
+		if err := validateListenAddr("proxy.dns_listen", dnsAddr, c.Proxy.AllowNonLoopback); err != nil {
+			return err
+		}
+		if dnsAddr == c.Proxy.Socks5Addr || dnsAddr == c.Proxy.HTTPAddr {
+			return fmt.Errorf("proxy.dns_listen %q must differ from proxy.socks5_addr and proxy.http_addr", dnsAddr)
+		}
+	}
+	if c.Proxy.DNSUpstream != "" {
+		upstream, err := normalizeDNSUpstream(c.Proxy.DNSUpstream)
+		if err != nil {
+			return err
+		}
+		c.Proxy.DNSUpstream = upstream
 	}
 
 	if c.StateDir == "" {
@@ -378,6 +453,31 @@ func validateListenAddr(key, addr string, allowNonLoopback bool) error {
 		return fmt.Errorf("%s %q is not a loopback address; the proxy is unauthenticated and would be an open proxy into every configured network — set proxy.allow_non_loopback = true to accept that", key, addr)
 	}
 	return nil
+}
+
+// normalizeDNSUpstream validates a proxy.dns_upstream value (host or
+// host:port) and returns it as host:port, defaulting the port to 53.
+func normalizeDNSUpstream(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	host, portStr, err := net.SplitHostPort(s)
+	if err != nil {
+		// No port (or a bare IPv6 address): treat the whole value as host.
+		host, portStr = strings.Trim(s, "[]"), "53"
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("proxy.dns_upstream %q has invalid port %q", raw, portStr)
+	}
+	if host == "" {
+		return "", fmt.Errorf("proxy.dns_upstream %q has an empty host", raw)
+	}
+	if _, err := netip.ParseAddr(host); err != nil {
+		if err := ValidateDomain(NormalizeDomain(host)); err != nil {
+			return "", fmt.Errorf("proxy.dns_upstream host %q is not an IP address or valid hostname", host)
+		}
+		host = NormalizeDomain(host)
+	}
+	return net.JoinHostPort(host, strconv.Itoa(port)), nil
 }
 
 // validateHTTPURL checks that raw is an http(s) URL with a host. When

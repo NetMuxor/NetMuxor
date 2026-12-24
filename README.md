@@ -1,6 +1,6 @@
 # NetMuxor
 
-NetMuxor is a single-binary Headscale/Tailscale userspace muxer written in Go. It embeds multiple `tailscale.com/tsnet` nodes in-process and exposes a unified local SOCKS5 proxy, HTTP/CONNECT proxy, and PAC endpoint that routes connections by hostname suffix—leaving your primary system `tailscaled` (TUN + MagicDNS) untouched.
+NetMuxor is a single-binary Headscale/Tailscale userspace muxer written in Go. It embeds multiple `tailscale.com/tsnet` nodes in-process and exposes a unified local SOCKS5 proxy (TCP CONNECT + UDP ASSOCIATE), HTTP/CONNECT proxy, PAC endpoint, and DNS mux that route connections and name resolution by hostname suffix—leaving your primary system `tailscaled` (TUN + MagicDNS) untouched.
 
 ## Features
 
@@ -13,7 +13,9 @@ NetMuxor is a single-binary Headscale/Tailscale userspace muxer written in Go. I
 - **Primary tailnet coexistence**: With `fallback = "direct"` (the default), unmatched hosts—including your primary system `tailscaled` tailnet and the public internet—dial directly via the OS network stack.
 - **Drop-in SSH integration**: `netmuxor dial %h %p` acts as an SSH `ProxyCommand` without needing `nc -X 5`.
 - **Browser PAC auto-config**: Serve `http://127.0.0.1:1056/proxy.pac` so only matching tailnet/headscale domains traverse the proxy. The PAC mirrors the router, including IPv6 CIDRs and `fallback = "reject"`.
-- **Safe by default**: The unauthenticated proxies refuse non-loopback binds unless `proxy.allow_non_loopback = true`; config writes are atomic `0600`, preserve comments and `env:` auth-key references, and never expand secrets to disk.
+- **DNS mux**: A local resolver on `127.0.0.1:1053` (UDP + TCP) answers from the same route table — discovered peer hostnames are synthesized from known IPs, suffix matches forward to that net's MagicDNS (`100.100.100.100`) through the net itself, and unmatched names go to your normal upstream (`fallback = "direct"`) or are REFUSED (`fallback = "reject"`, never leaked). Disable with `dns_listen = ""`.
+- **SOCKS5 UDP ASSOCIATE**: UDP relaying (DNS, QUIC, mosh, VoIP) with the same health-aware routing and failover as TCP; fragmented datagrams are dropped, sessions idle-expire and die with the TCP control connection.
+- **Safe by default**: The unauthenticated proxies and DNS mux refuse non-loopback binds unless `proxy.allow_non_loopback = true`; config writes are atomic `0600`, preserve comments and `env:` auth-key references, and never expand secrets to disk.
 
 ## Quickstart
 
@@ -88,6 +90,25 @@ Or use `netmuxor pac` to inspect the generated PAC script.
 curl --proxy socks5h://127.0.0.1:1055 http://service.hs1.internal:8080/healthz
 ```
 
+### DNS mux (split DNS)
+
+Point a resolver at `127.0.0.1:1053` and tailnet names resolve through the right net while everything else uses your normal upstream (`proxy.dns_upstream`, defaulting to the first nameserver in `/etc/resolv.conf`). Known peer hostnames (`box`, `box.tail1234.ts.net`) are answered directly from discovered IPs; other names under a routed suffix are forwarded to that net's MagicDNS. With `fallback = "reject"`, unmatched names are REFUSED instead of leaking to an upstream resolver.
+
+systemd-resolved, per-link split DNS (only routed suffixes go to NetMuxor):
+
+```bash
+sudo resolvectl dns lo 127.0.0.1:1053
+sudo resolvectl domain lo '~hs1.internal' '~tail1234.ts.net'
+```
+
+NetworkManager (per connection; `~suffix` marks routing-only domains):
+
+```bash
+nmcli connection modify <conn> ipv4.dns "127.0.0.1" ipv4.dns-search "~hs1.internal ~tail1234.ts.net" ipv4.ignore-auto-dns yes
+```
+
+Note the port: systemd-resolved accepts `127.0.0.1:1053` as above; tools that only accept a bare IP need NetMuxor on port 53, which requires privileges — set `dns_listen = "127.0.0.1:53"` and run with `CAP_NET_BIND_SERVICE` (e.g. `setcap cap_net_bind_service=+ep`) or as root. Browsers with DNS-over-HTTPS enabled bypass the system resolver (and the mux) for public names; tailnet names still need the mux or the PAC/proxy path, so consider disabling DoH or using `socks5h://` so names resolve proxy-side.
+
 ## DeckNexus Integration
 
 If you run [DeckNexus](https://decknexus.axonwall.com) in front of Headscale + Axonwall firewalls, NetMuxor can authenticate directly against your DeckNexus portal, mint a Headscale Pre-Auth Key, and sync all granted Axonwall subnet CIDRs into `config.toml` automatically:
@@ -114,4 +135,4 @@ Requests to any synced CIDR (e.g., `10.42.1.25:5432`) are matched via longest-pr
 ## Primary Tailnet Coexistence & Migration Path
 
 - **Coexistence (Default)**: Keep your primary `tailscaled` systemd service running with full L3 TUN and MagicDNS (`100.100.100.100`). Only configure your *secondary* Headscale and Tailscale networks in NetMuxor. Because `fallback = "direct"`, any host not matching a NetMuxor domain dials through your normal OS stack (including your primary `tailscaled`).
-- **Migration**: If you later want NetMuxor to manage your primary tailnet too, add it as another `[[networks]]` entry in `config.toml`, authenticate it via `netmuxor up`, and stop/disable the system `tailscaled` service once verified. (Note: `tsnet` userspace networking supports TCP/UDP proxying via SOCKS5/HTTP; raw ICMP `ping` or L3 subnet routing still requires a kernel TUN daemon.)
+- **Migration**: If you later want NetMuxor to manage your primary tailnet too, add it as another `[[networks]]` entry in `config.toml`, authenticate it via `netmuxor up`, and stop/disable the system `tailscaled` service once verified. (Note: `tsnet` userspace networking supports TCP/UDP proxying via SOCKS5 (CONNECT + UDP ASSOCIATE)/HTTP and name resolution via the DNS mux; raw ICMP `ping` or L3 subnet routing still requires a kernel TUN daemon.)

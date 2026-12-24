@@ -189,3 +189,75 @@ func TestSaveAtomicAndPerms(t *testing.T) {
 		}
 	}
 }
+
+func TestDNSConfigDefaultsAndValidation(t *testing.T) {
+	base := "\n[[networks]]\nname = \"hs1\"\ndomains = [\"hs1.internal\"]\n"
+
+	// Unset dns_listen defaults to enabled on DefaultDNSAddr.
+	cfg, err := Parse([]byte(base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if addr, enabled := cfg.Proxy.DNSListenAddr(); !enabled || addr != DefaultDNSAddr {
+		t.Errorf("default DNS listen = %q, %v; want %q, true", addr, enabled, DefaultDNSAddr)
+	}
+
+	// Explicit empty disables.
+	cfg, err = Parse([]byte("[proxy]\ndns_listen = \"\"\n" + base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, enabled := cfg.Proxy.DNSListenAddr(); enabled {
+		t.Error("dns_listen = \"\" must disable the DNS mux")
+	}
+
+	// Non-loopback refused without allow_non_loopback.
+	if _, err := Parse([]byte("[proxy]\ndns_listen = \"0.0.0.0:1053\"\n" + base)); err == nil ||
+		!strings.Contains(err.Error(), "allow_non_loopback") {
+		t.Errorf("non-loopback dns_listen: err = %v", err)
+	}
+	if _, err := Parse([]byte("[proxy]\ndns_listen = \"0.0.0.0:1053\"\nallow_non_loopback = true\n" + base)); err != nil {
+		t.Errorf("allow_non_loopback dns_listen: %v", err)
+	}
+
+	// Collision with the SOCKS5 listener refused.
+	if _, err := Parse([]byte("[proxy]\ndns_listen = \"127.0.0.1:1055\"\n" + base)); err == nil {
+		t.Error("dns_listen colliding with socks5_addr must fail")
+	}
+
+	// Upstream normalization: bare host gets :53, host:port kept.
+	cfg, err = Parse([]byte("[proxy]\ndns_upstream = \"9.9.9.9\"\n" + base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Proxy.DNSUpstream != "9.9.9.9:53" {
+		t.Errorf("dns_upstream = %q, want 9.9.9.9:53", cfg.Proxy.DNSUpstream)
+	}
+	cfg, err = Parse([]byte("[proxy]\ndns_upstream = \"[::1]:5353\"\n" + base))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Proxy.DNSUpstream != "[::1]:5353" {
+		t.Errorf("dns_upstream = %q, want [::1]:5353", cfg.Proxy.DNSUpstream)
+	}
+	if _, err := Parse([]byte("[proxy]\ndns_upstream = \"bad host!:53\"\n" + base)); err == nil {
+		t.Error("invalid dns_upstream host must fail")
+	}
+	if _, err := Parse([]byte("[proxy]\ndns_upstream = \"1.1.1.1:99999\"\n" + base)); err == nil {
+		t.Error("invalid dns_upstream port must fail")
+	}
+}
+
+func TestDNSUpstreamFromResolvConf(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "resolv.conf")
+	if err := os.WriteFile(path, []byte("# comment\nsearch example.com\nnameserver 192.168.1.1\nnameserver 8.8.8.8\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := dnsUpstreamFromResolvConf(path); got != "192.168.1.1:53" {
+		t.Errorf("got %q, want 192.168.1.1:53", got)
+	}
+	if got := dnsUpstreamFromResolvConf(filepath.Join(dir, "missing")); got != DefaultDNSUpstream {
+		t.Errorf("missing file: got %q, want %q", got, DefaultDNSUpstream)
+	}
+}
