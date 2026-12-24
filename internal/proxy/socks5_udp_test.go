@@ -14,7 +14,10 @@ import (
 
 func startUDPEcho(t *testing.T) *net.UDPAddr {
 	t.Helper()
-	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1")})
+	// Dual-stack: the domain-destination test dials "localhost",
+	// which resolves to ::1 first on many systems (CI included) —
+	// an IPv4-only echo socket would never see those datagrams.
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +32,10 @@ func startUDPEcho(t *testing.T) *net.UDPAddr {
 			_, _ = conn.WriteToUDP(buf[:n], client)
 		}
 	}()
-	return conn.LocalAddr().(*net.UDPAddr)
+	return &net.UDPAddr{
+		IP:   net.ParseIP("127.0.0.1"),
+		Port: conn.LocalAddr().(*net.UDPAddr).Port,
+	}
 }
 
 func startSOCKS5(t *testing.T, router *mux.Router) string {

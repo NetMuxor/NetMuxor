@@ -415,6 +415,7 @@ func (s *SOCKS5Server) relayUDPReplies(relay udpReplyWriter, client *net.UDPAddr
 		packet = append(packet, sess.header...)
 		packet = append(packet, buf[:n]...)
 		if _, err := relay.WriteToUDP(packet, client); err != nil {
+			s.errLog("socks5 udp reply to %s failed: %v", client, err)
 			return
 		}
 	}
